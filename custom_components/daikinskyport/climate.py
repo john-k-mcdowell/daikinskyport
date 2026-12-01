@@ -439,15 +439,26 @@ class Thermostat(ClimateEntity, RestoreEntity):
         self._last_hvac_mode = (
             self._hvac_mode if self._hvac_mode != HVACMode.OFF else None
         )
+        onelite = self.thermostat.get("_daikin_schema") == "onelite"
         fan_setting = self.thermostat.get("fanCirculate", 0)
         fan_speed = self.thermostat.get("fanCirculateSpeed", 0)
-        if fan_setting == 1:
+        if onelite:
+            # The One Lite has no fan circulation setting, only a live fan status.
+            self._fan_mode = None
+        elif fan_setting == 1:
             self._fan_mode = DAIKIN_FAN_TO_HASS.get(fan_speed + 3, FAN_ON)
         else:
             self._fan_mode = DAIKIN_FAN_TO_HASS.get(fan_setting, FAN_AUTO)
         self._fan_speed = DAIKIN_FAN_SPEED_TO_HASS.get(fan_speed, FAN_LOW)
         if self.thermostat.get("geofencingAway", False):
             self._preset_mode = PRESET_AWAY
+        elif onelite:
+            if not self.thermostat.get("progOn"):
+                self._preset_mode = PRESET_MANUAL
+            elif self._onelite_hold_active():
+                self._preset_mode = PRESET_TEMP_HOLD
+            else:
+                self._preset_mode = PRESET_SCHEDULE
         elif self.thermostat.get("schedOverride", 0) == 1:
             self._preset_mode = PRESET_TEMP_HOLD
         elif self.thermostat.get("schedEnabled", False):
@@ -456,6 +467,19 @@ class Thermostat(ClimateEntity, RestoreEntity):
             self._preset_mode = PRESET_MANUAL
 
         self._operation_list = []
+        if onelite:
+            # Capabilities cannot be read from the One Lite cloud data: the terminal
+            # and runtime fields only show what is running now.  availableModes is the
+            # installer's mode limit (setup step 26); 0 is "all modes" on a unit that
+            # offers Heat, Cool and Auto in the Skyport app.  Its other values are not
+            # documented, so every mode is offered and the raw value is exposed.
+            self._operation_list = [
+                HVACMode.AUTO,
+                HVACMode.HEAT,
+                HVACMode.COOL,
+                HVACMode.OFF,
+            ]
+            return
         if self.thermostat.get("ctSystemCapHeat", True):
             self._operation_list.append(HVACMode.HEAT)
         if self.thermostat.get("ctOutdoorNoofCoolStages", 0) > 0 or self.thermostat.get(
@@ -465,6 +489,35 @@ class Thermostat(ClimateEntity, RestoreEntity):
         if len(self._operation_list) == 2:
             self._operation_list.insert(0, HVACMode.AUTO)
         self._operation_list.append(HVACMode.OFF)
+
+    def _onelite_hold_active(self):
+        """Return True when a One Lite on its schedule has a one-period hold.
+
+        The One Lite has no hold flag.  Changing the setpoint while the schedule is
+        on only changes the running setpoints until the next schedule period.  The
+        thermostat reports the running period in dayPart (an index into dayNPrtM...),
+        so a hold is a heat/cool setpoint that differs from that period's scheduled
+        values.  The weekday-to-dayN mapping is not documented, so the setpoints
+        must differ from the period on every day before it counts as a hold.
+        Anything that cannot be checked is reported as the plain schedule.
+        """
+        part = self.thermostat.get("dayPart")
+        heat = self.thermostat.get("heatSP")
+        cool = self.thermostat.get("coolSP")
+        if not isinstance(part, int) or heat is None or cool is None:
+            return False
+        scheduled = []
+        for day in range(7):
+            sched_heat = self.thermostat.get(f"day{day}Prt{part}HeatSp")
+            sched_cool = self.thermostat.get(f"day{day}Prt{part}CoolSp")
+            if sched_heat is not None and sched_cool is not None:
+                scheduled.append((sched_heat, sched_cool))
+        if not scheduled:
+            return False
+        return not any(
+            abs(heat - sched_heat) < 0.05 and abs(cool - sched_cool) < 0.05
+            for sched_heat, sched_cool in scheduled
+        )
 
     def _value(self, skyport_key, onelite_key=None, default=None):
         """Return a Skyport value, falling back to its One Lite field name."""
@@ -704,7 +757,7 @@ class Thermostat(ClimateEntity, RestoreEntity):
         if "ctOutdoorMode" in self.thermostat:
             outdoor_mode = self.thermostat["ctOutdoorMode"].strip()
 
-        return {
+        attrs = {
             "fan": self.fan,
             "schedule_mode": self.thermostat.get("schedEnabled"),
             "fan_cfm": fan_cfm,
@@ -715,7 +768,11 @@ class Thermostat(ClimateEntity, RestoreEntity):
             "dehumidification_demand": dehumidification_demand,
             "humidification_demand": humidification_demand,
             "thermostat_version": self.thermostat.get("statFirmware"),
-            "night_mode_active": self.thermostat.get("nightModeActive"),
+            "night_mode_active": (
+                None
+                if self.thermostat.get("_daikin_schema") == "onelite"
+                else self.thermostat.get("nightModeActive")
+            ),
             "night_mode_enabled": self.thermostat.get("nightModeEnabled"),
             "indoor_mode": indoor_mode,
             "outdoor_mode": outdoor_mode,
@@ -725,6 +782,14 @@ class Thermostat(ClimateEntity, RestoreEntity):
                 self._last_hvac_mode.value if self._last_hvac_mode is not None else None
             ),
         }
+        if self.thermostat.get("_daikin_schema") == "onelite":
+            # Raw installer settings, so owners of other One Lite systems can report
+            # what their equipment returns (their meaning is not documented).
+            attrs["available_modes"] = self.thermostat.get("availableModes")
+            attrs["heat_pump_jumper"] = self.thermostat.get("hpJp")
+            attrs["reversing_valve_jumper"] = self.thermostat.get("revValveJp")
+            attrs["gas_electric_jumper"] = self.thermostat.get("gasElecJp")
+        return attrs
 
     def set_preset_mode(self, preset_mode):
         """Activate a preset."""
