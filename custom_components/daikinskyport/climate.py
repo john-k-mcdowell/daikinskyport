@@ -33,6 +33,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import DaikinSkyportData
@@ -148,6 +149,9 @@ PRESET_TO_DAIKIN_HOLD = {
     HOLD_4HR: 240,
     HOLD_8HR: 480,
 }
+
+# Seconds after a settings change at which to fetch from the cloud again.
+REFRESH_AFTER_WRITE_SECONDS = (15, 45)
 
 SERVICE_RESUME_PROGRAM = "daikin_resume_program"
 SERVICE_SET_FAN_SCHEDULE = "daikin_set_fan_schedule"
@@ -417,6 +421,7 @@ class Thermostat(ClimateEntity, RestoreEntity):
             FAN_SCHEDULE,
         ]
         self.update_without_throttle = False
+        self._refresh_unsubs = []
 
     def _apply_thermostat(self):
         """Apply state from either the One/One+ or One Lite API schema."""
@@ -555,6 +560,11 @@ class Thermostat(ClimateEntity, RestoreEntity):
 
     async def async_update(self):
         """Get the latest state from the thermostat."""
+        # skip_next means a setting was just written and this poll will be
+        # skipped, so fetch again shortly to pick up what the cloud accepted.
+        if self.data.daikinskyport.skip_next:
+            self._schedule_refreshes()
+
         if self.update_without_throttle:
             await self.data._async_update_data(no_throttle=True)
             self.update_without_throttle = False
@@ -563,6 +573,27 @@ class Thermostat(ClimateEntity, RestoreEntity):
 
         self.thermostat = self.data.daikinskyport.get_thermostat(self.thermostat_index)
         self._apply_thermostat()
+
+    def _schedule_refreshes(self):
+        """Fetch from the cloud after a change, replacing any pending fetches."""
+        self._cancel_refreshes()
+        self._refresh_unsubs = [
+            async_call_later(self.hass, delay, self._async_delayed_refresh)
+            for delay in REFRESH_AFTER_WRITE_SECONDS
+        ]
+
+    def _cancel_refreshes(self):
+        for unsub in self._refresh_unsubs:
+            unsub()
+        self._refresh_unsubs = []
+
+    async def _async_delayed_refresh(self, _now):
+        self.data.daikinskyport.skip_next = False
+        self.update_without_throttle = True
+        self.async_schedule_update_ha_state(True)
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_refreshes()
 
     @property
     def device_info(self) -> DeviceInfo:
